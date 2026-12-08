@@ -1,6 +1,17 @@
 // 发布新版本时，在数组开头添加一条面向用户的简短更新记录。
 const releases = [
   {
+    version: '1.2.4',
+    date: '2026-12-08',
+    title: '批量养护更稳，进度更清楚',
+    changes: [
+      '修复批量养护首次保存失败的问题，养护记录更可靠。',
+      '批量操作每 20 项分批处理，减少事项太多导致的超时。',
+      '进度按已确认结果显示，超时后可核对，不再误报全部失败。',
+      '重新进入后可继续原批次，保留原来的养护日期，避免重复记录。'
+    ]
+  },
+  {
     version: '1.2.3',
     date: '2026-11-12',
     title: '小花园首页，更清楚也更完整',
@@ -55,5 +66,5 @@ const releases = [
   }
 ];
 
-// Last production version confirmed by the project owner, not the CLI.
-module.exports = { releases, current: releases[0], publishedBaseline: '1.2.2' };
+// Last production version verified in the WeChat console on 2026-12-08, not the CLI.
+module.exports = { releases, current: releases[0], publishedBaseline: '1.2.3' };

@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const format = require('../utils/format');
+const releases = require('../config/releases');
 const { loadScript, fakeWx } = require('./helpers/runtime');
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -110,8 +111,8 @@ test('suspended notices wait for migration and only the foreground host receives
 
 function currentReleaseFixture(options = {}) {
   const wx = options.wx || fakeWx();
-  const release = structuredClone(require('../config/releases'));
-  release.current.version = options.currentVersion || '1.2.3';
+  const release = structuredClone(releases);
+  if (options.currentVersion !== undefined) release.current.version = options.currentVersion;
   if (options.seen !== undefined) wx.setStorageSync('lastSeenRelease', options.seen);
   if (options.enabled !== undefined) wx.setStorageSync('updateNoticesEnabled', options.enabled);
   const timers = new Map();
@@ -143,17 +144,23 @@ function currentReleaseFixture(options = {}) {
   };
 }
 
-for (const previousVersion of ['1.2.2', '1.1.3']) {
+function nextPatch(version) {
+  const parts = version.split('.');
+  parts[2] = String(Number(parts[2]) + 1);
+  return parts.join('.');
+}
+
+for (const previousVersion of ['1.2.3', '1.2.2', '1.1.3']) {
   test('the current release notifies ' + previousVersion + ' users exactly once', async () => {
     const f = currentReleaseFixture({ seen: previousVersion });
     f.api.show(f.host); await settle();
     const notice = f.rendered.at(-1);
     assert.equal(notice.kind, 'release');
     assert.equal(notice.title, f.release.current.title);
-    assert.ok(notice.description.includes('1.2.3'));
+    assert.ok(notice.description.includes(releases.current.version));
     assert.ok(notice.description.includes(f.release.current.date));
     assert.deepEqual(notice.changes, f.release.current.changes);
-    assert.equal(f.wx.getStorageSync('lastSeenRelease'), '1.2.3');
+    assert.equal(f.wx.getStorageSync('lastSeenRelease'), releases.current.version);
     f.api.close(f.host, false); await settle();
     f.api.hide(f.host); f.api.show(f.host); await settle();
     assert.equal(f.rendered.at(-1), null);
@@ -163,22 +170,23 @@ for (const previousVersion of ['1.2.2', '1.1.3']) {
 }
 
 test('an already seen current release stays dismissed after reopening', async () => {
-  const f = currentReleaseFixture({ seen: '1.2.3' });
+  const f = currentReleaseFixture({ seen: releases.current.version });
   f.api.show(f.host); await settle();
   f.api.hide(f.host); f.api.show(f.host); await settle();
   assert.equal(f.rendered.at(-1), null);
   assert.equal(f.rendered.filter(notice => notice && notice.kind === 'release').length, 0);
-  assert.equal(f.wx.getStorageSync('lastSeenRelease'), '1.2.3');
+  assert.equal(f.wx.getStorageSync('lastSeenRelease'), releases.current.version);
   assert.equal(f.dataReads(), 0);
 });
 
 test('older code does not notify or overwrite a newer seen release', async () => {
-  const f = currentReleaseFixture({ seen: '1.2.4' });
+  const newerVersion = nextPatch(releases.current.version);
+  const f = currentReleaseFixture({ seen: newerVersion });
   f.api.show(f.host); await settle();
   f.api.signal(); await f.flush();
   assert.equal(f.rendered.at(-1), null);
   assert.equal(f.rendered.filter(notice => notice && notice.kind === 'release').length, 0);
-  assert.equal(f.wx.getStorageSync('lastSeenRelease'), '1.2.4');
+  assert.equal(f.wx.getStorageSync('lastSeenRelease'), newerVersion);
   assert.equal(f.dataReads(), 0);
 });
 
@@ -194,20 +202,25 @@ test('release notifications compare patch numbers numerically across 9 and 10', 
 });
 
 test('disabling the current popup survives restart and future releases until re-enabled', async () => {
-  const first = currentReleaseFixture({ seen: '1.2.2' });
+  const first = currentReleaseFixture({ seen: '1.2.3' });
   first.api.show(first.host); await settle();
   assert.equal(first.rendered.at(-1).kind, 'release');
   first.api.close(first.host, true); await settle();
   assert.equal(first.api.updatesEnabled(), false);
 
-  const later = currentReleaseFixture({ wx: first.wx, currentVersion: '1.2.4' });
+  const restarted = currentReleaseFixture({ wx: first.wx });
+  restarted.api.show(restarted.host); await settle();
+  assert.equal(restarted.rendered.at(-1), null);
+  assert.equal(restarted.api.updatesEnabled(), false);
+  const futureVersion = nextPatch(releases.current.version);
+  const later = currentReleaseFixture({ wx: restarted.wx, currentVersion: futureVersion });
   later.api.show(later.host); await settle();
   assert.equal(later.rendered.at(-1), null);
-  assert.equal(later.wx.getStorageSync('lastSeenRelease'), '1.2.3');
+  assert.equal(later.wx.getStorageSync('lastSeenRelease'), releases.current.version);
   assert.equal(later.api.updatesEnabled(), false);
   later.api.setUpdatesEnabled(true); await later.flush();
   assert.equal(later.rendered.at(-1).kind, 'release');
-  assert.equal(later.wx.getStorageSync('lastSeenRelease'), '1.2.4');
+  assert.equal(later.wx.getStorageSync('lastSeenRelease'), futureVersion);
   later.api.close(later.host, false); await settle();
   later.api.hide(later.host); later.api.show(later.host); await settle();
   assert.equal(later.rendered.at(-1), null);
@@ -222,5 +235,5 @@ test('the saved settings preference prevents the current release until explicitl
   assert.equal(f.wx.getStorageSync('lastSeenRelease'), '1.1.3');
   f.api.setUpdatesEnabled(true); await f.flush();
   assert.equal(f.rendered.at(-1).kind, 'release');
-  assert.equal(f.wx.getStorageSync('lastSeenRelease'), '1.2.3');
+  assert.equal(f.wx.getStorageSync('lastSeenRelease'), releases.current.version);
 });
