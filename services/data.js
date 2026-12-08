@@ -3,6 +3,10 @@ const profile = require('../utils/profile');
 const storage = require('../utils/storage');
 const constants = require('../utils/constants');
 const batchCare = require('./batch-care');
+const batchJournal = require('./batch-care-journal');
+const cloudEnv = require('../config/env');
+const { uniqueId } = require('../utils/id');
+const format = require('../utils/format');
 
 function call(name, data) {
   return new Promise((resolve, reject) => {
@@ -323,6 +327,124 @@ function mutate(name, data) {
   });
 }
 
+let activeCareBatch = null;
+
+function batchIdentity() {
+  const session = account.getSession() || {};
+  if (!account.isAuthorized() || typeof session.openid !== 'string' || !session.openid) return null;
+  return { owner: session.openid, epoch: String(session.loggedInAt || '') + ':' + String(session.expiresAt || '') };
+}
+
+async function waitForBatchSession() {
+  try {
+    const app = typeof getApp === 'function' ? getApp() : null;
+    if (app && app.globalData && app.globalData.sessionReady) await app.globalData.sessionReady;
+  } catch (error) { /* A valid cached session can still be used after restoration fails. */ }
+}
+
+function batchSummary(entry, extra) {
+  return batchCare.summarize(entry.results, Object.assign({
+    kind: entry.kind, requestId: entry.requestId, date: entry.date, tasks: entry.tasks
+  }, extra || {}));
+}
+
+function getPendingCareBatch() {
+  const identity = batchIdentity();
+  if (!identity) return null;
+  const entry = batchJournal.read(cloudEnv.envId, identity.owner);
+  return entry ? batchSummary(entry) : null;
+}
+
+async function processCareBatch(tasks, options, action) {
+  const settings = options || {};
+  const initialIdentity = batchIdentity();
+  await waitForBatchSession();
+  if (settings.shouldContinue && !settings.shouldContinue()) return null;
+  const identity = batchIdentity();
+  if (!identity) throw new Error('请登录后继续批量处理');
+  if (initialIdentity && initialIdentity.owner !== identity.owner) return null;
+  if (activeCareBatch) throw new Error('上一批仍在处理，请稍后核对进度。');
+  const canContinue = () => {
+    const current = batchIdentity();
+    return !!current && current.owner === identity.owner && current.epoch === identity.epoch;
+  };
+  const assertOwner = () => {
+    if (!canContinue()) {
+      const error = new Error('登录状态已变化，批量处理已暂停。');
+      error.code = 'BATCH_ACCOUNT_CHANGED';
+      throw error;
+    }
+  };
+  let entry = batchJournal.read(cloudEnv.envId, identity.owner);
+  if (action === 'start') {
+    if (entry) {
+      const error = new Error('还有一批事项待确认，请先核对进度或继续原批次。');
+      error.code = 'BATCH_PENDING';
+      throw error;
+    }
+    if (!entry) {
+      const source = batchCare.normalizeTasks(tasks);
+      entry = batchJournal.write(cloudEnv.envId, identity.owner, {
+        kind: settings.kind || 'tasks', requestId: settings.requestId || uniqueId('care'), date: settings.date || format.today(),
+        tasks: source, results: source.map(task => ({ key: task.key, status: 'pending' }))
+      });
+    }
+  }
+  if (!entry) return null;
+  const lease = {};
+  activeCareBatch = lease;
+  const saveState = state => {
+    assertOwner();
+    const current = batchJournal.read(cloudEnv.envId, identity.owner);
+    if (!current || current.requestId !== entry.requestId) throw new Error('恢复批次已变化，已暂停处理。');
+    entry = batchJournal.write(cloudEnv.envId, identity.owner, Object.assign({}, entry, { results: state.results }));
+  };
+  const read = async (name, payload) => {
+    assertOwner();
+    const result = await call(name, payload);
+    assertOwner();
+    return result;
+  };
+  const write = async (name, payload) => {
+    assertOwner();
+    invalidateBundle();
+    try { return await read(name, payload); }
+    finally { invalidateBundle(); }
+  };
+  try {
+    let result;
+    const coreOptions = Object.assign({}, settings, {
+      requestId: entry.requestId, date: entry.date, results: entry.results, read, canContinue, onState: saveState
+    });
+    if (action === 'inspect') {
+      const prior = new Map(entry.results.map(row => [row.key, row]));
+      const targets = entry.tasks.filter(task => !['saved', 'skipped'].includes(prior.get(task.key).status));
+      if (targets.length) {
+        const checked = await batchCare.inspectTasks(targets, read, coreOptions);
+        assertOwner();
+        const observed = new Map(checked.results.map(row => [row.key, row]));
+        const results = entry.results.map(row => {
+          const found = observed.get(row.key);
+          return found && ['saved', 'skipped'].includes(found.status) ? found : row;
+        });
+        saveState({ results });
+        result = batchSummary(entry, { message: checked.message, supported: checked.supported });
+      } else result = batchSummary(entry);
+    } else {
+      result = await batchCare.completeTasks(entry.tasks, write, coreOptions);
+      assertOwner();
+      result = Object.assign(result, { kind: entry.kind, tasks: entry.tasks });
+    }
+    assertOwner();
+    invalidateBundle();
+    if (!result.failed && !result.unknown && !result.pending) batchJournal.remove(cloudEnv.envId, identity.owner, entry.requestId);
+    require('./notifications').signal();
+    return result;
+  } finally {
+    if (activeCareBatch === lease) activeCareBatch = null;
+  }
+}
+
 function plantPayload(plant) {
   const payload = {
     id: plant.id || '',
@@ -382,9 +504,12 @@ module.exports = {
   saveTag: (tag) => mutate('manageTag', tag).then(result => result.tag),
   deleteTag: (id) => mutate('manageTag', { action: 'delete', id }),
   mergeEnvironmentTag: (environmentId) => mutate('manageTag', { action: 'mergeEnvironment', environmentId }),
-  completeCareTasks: (tasks, options) => batchCare.completeTasks(tasks, mutate, options),
-  batchCare: (plantIds, type, options) => batchCare.completeTasks(
-    plantIds.map(plantId => ({ key: plantId + '_' + type, plantId, type })), mutate, options
+  getPendingCareBatch,
+  resumeCareBatch: options => processCareBatch(null, options, 'resume'),
+  inspectPendingCareBatch: options => processCareBatch(null, options, 'inspect'),
+  completeCareTasks: (tasks, options) => processCareBatch(tasks, options, 'start'),
+  batchCare: (plantIds, type, options) => processCareBatch(
+    plantIds.map(plantId => ({ key: plantId + '_' + type, plantId, type })), Object.assign({}, options, { kind: 'care' }), 'start'
   ),
   plantPayload
 };

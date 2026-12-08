@@ -1,6 +1,26 @@
 /* pages/reminders/reminders.wxss */
 .container { padding-bottom: 60rpx; }
 
+.batch-recovery { border: 1rpx solid #d5e3da; background: linear-gradient(135deg, #f0f7f2, #ffffff); }
+.batch-recovery-error { border: 1rpx solid #e7d6bb; background: #fff9ef; }
+.batch-recovery-error .care-desc { color: #986c35; }
+.batch-recovery-error .batch-check-btn { margin-top: 20rpx; }
+.batch-recovery-head { display: flex; flex-direction: column; gap: 8rpx; }
+.batch-recovery-date { color: #687b6d; font-size: 23rpx; }
+.batch-recovery-counts { display: flex; gap: 12rpx; margin: 24rpx 0 12rpx; }
+.batch-recovery-counts > view { flex: 1; min-width: 0; }
+.batch-count { display: block; color: #2e7d5b; font-size: 36rpx; font-weight: 700; }
+.batch-count.is-uncertain { color: #b07e37; }
+.batch-count-label { display: block; margin-top: 6rpx; color: #687b6d; font-size: 22rpx; }
+.batch-recovery-retry { display: block; margin-top: 12rpx; color: #986c35; font-size: 23rpx; }
+.batch-recovery-actions { display: flex; gap: 16rpx; margin-top: 24rpx; }
+.batch-recovery-actions .batch-care-btn { flex: 1; padding: 0 12rpx; }
+.batch-recovery-actions .batch-check-btn { border: 1rpx solid #c7d9cc; background: #ffffff; color: #2e7d5b; }
+.batch-recovery-actions .batch-check-btn[disabled] { border-color: #d8e1da; color: #95a399; }
+.batch-progress-track { overflow: hidden; height: 8rpx; margin-top: 16rpx; border-radius: 8rpx; background: #e0ebe3; }
+.batch-progress-bar { height: 100%; border-radius: 8rpx; background: linear-gradient(90deg, #2e7d5b, #7aab87); transition: width 0.25s ease; }
+.batch-live-progress .care-desc { margin-top: 0; }
+
 .section-tabs {
   display: flex;
   margin-bottom: 24rpx;

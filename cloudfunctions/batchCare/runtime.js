@@ -47,7 +47,8 @@ function interval(value) {
 async function openContext(requireUser) {
   const openid = cloud.getWXContext().OPENID;
   if (requireUser !== false && !openid) return { error: fail('未获取到微信用户身份') };
-  return { openid: openid || '', db: cloud.database() };
+  // New care records do not exist yet; transaction reads must return null.
+  return { openid: openid || '', db: cloud.database({ throwOnNotFound: false }) };
 }
 
 async function ensure(db, name) {

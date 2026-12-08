@@ -2,8 +2,40 @@
 <block wx:else>
 <notice-center></notice-center>
 <view class="container">
-  <view class="card load-error" wx:if="{{loadError}}" bindtap="load">{{loadError}}，点此重试</view>
+  <view class="card load-error" wx:if="{{loadError}}" bindtap="retryLoad">{{loadError}}，点此重试</view>
   <view class="card load-hint" wx:elif="{{loading}}">正在读取养护数据…</view>
+
+  <view class="card batch-recovery-error" wx:if="{{batchRecoveryError}}">
+    <text class="care-title">恢复进度暂不可用</text>
+    <text class="care-desc">{{batchRecoveryError}}</text>
+    <button class="batch-care-btn batch-check-btn" bindtap="retryPendingBatch" disabled="{{busy || loading}}">重试读取进度</button>
+  </view>
+  <view class="card batch-recovery" wx:if="{{pendingBatch}}">
+    <view class="batch-recovery-head">
+      <text class="care-title">{{pendingBatch.kind==='care' ? '待恢复的批量养护' : '待恢复的批量维护'}}</text>
+      <text class="batch-recovery-date">记录日期 {{pendingBatch.date}}</text>
+    </view>
+    <view class="batch-recovery-counts">
+      <view><text class="batch-count">{{pendingBatch.total}}</text><text class="batch-count-label">本批总数</text></view>
+      <view><text class="batch-count">{{pendingBatch.confirmed}}</text><text class="batch-count-label">已确认</text></view>
+      <view><text class="batch-count is-uncertain">{{pendingBatch.unknown}}</text><text class="batch-count-label">待确认</text></view>
+      <view><text class="batch-count">{{pendingBatch.pending}}</text><text class="batch-count-label">未处理</text></view>
+    </view>
+    <text class="batch-recovery-retry" wx:if="{{pendingBatch.failed}}">另有 {{pendingBatch.failed}} 项需重试</text>
+    <text class="care-desc">{{pendingBatch.remaining ? '继续完成将沿用原批次和日期，不会重复记录已确认事项。' : '本批已确认，核对进度可完成清理并刷新列表。'}}</text>
+    <view class="batch-recovery-progress" wx:if="{{batchProgress}}">
+      <text class="care-desc">{{batchProgress}}</text>
+      <view class="batch-progress-track"><view class="batch-progress-bar" style="width:{{batchProgressPercent}}%"></view></view>
+    </view>
+    <view class="batch-recovery-actions">
+      <button class="batch-care-btn batch-check-btn" bindtap="checkPendingBatch" disabled="{{busy || loading}}">核对进度</button>
+      <button class="batch-care-btn" bindtap="resumePendingBatch" disabled="{{busy || loading || !pendingBatch.remaining}}">{{pendingBatch.remaining ? '继续完成' : '已确认'}}</button>
+    </view>
+  </view>
+  <view class="card batch-live-progress" wx:if="{{batchProgress && !pendingBatch}}">
+    <text class="care-desc">{{batchProgress}}</text>
+    <view class="batch-progress-track"><view class="batch-progress-bar" style="width:{{batchProgressPercent}}%"></view></view>
+  </view>
 
   <view class="section-tabs">
     <view
@@ -22,7 +54,7 @@
         <text class="care-title">记录今天的养护</text>
         <text class="care-desc">选择植物可批量操作，单独记录可填写备注和照片</text>
       </view>
-      <button class="batch-care-btn" bindtap="batchCare" disabled="{{busy || loading || loadError || !selectedCareCount}}">
+      <button class="batch-care-btn" bindtap="batchCare" disabled="{{busy || loading || loadError || pendingBatch || batchRecoveryError || !selectedCareCount}}">
         批量养护{{selectedCareCount ? '（' + selectedCareCount + '）' : ''}}
       </button>
     </view>
@@ -76,9 +108,8 @@
           <text data-scope="all" bindtap="selectTaskScope">全选清单</text>
           <text data-scope="none" bindtap="selectTaskScope">取消全选</text>
         </view>
-        <view class="care-intro"><text class="care-desc">已选 {{selectedTaskCount}} 项，包含未翻页的事项</text><button class="batch-care-btn" bindtap="completeSelectedTasks" disabled="{{busy || loading || loadError || !selectedTaskCount}}">批量完成</button></view>
+        <view class="care-intro"><text class="care-desc">已选 {{selectedTaskCount}} 项，包含未翻页的事项</text><button class="batch-care-btn" bindtap="completeSelectedTasks" disabled="{{busy || loading || loadError || pendingBatch || batchRecoveryError || !selectedTaskCount}}">批量完成</button></view>
       </block>
-      <text class="care-desc" wx:if="{{batchProgress}}">{{batchProgress}}</text>
     </view>
     <view class="card" wx:if="{{upcomingWindow}}"><text class="care-desc">正在显示今天、逾期和未来两天的养护事项。</text><text class="section-more" bindtap="usePlantWindow">按每株设置显示</text></view>
     <view class="card" wx:if="{{manualTaskPlants.length}}">
@@ -135,7 +166,7 @@
 
     <block wx:if="{{activeView==='time'}}">
       <view class="card grouped-card" wx:for="{{timeGroups}}" wx:for-item="group" wx:key="key">
-        <view class="group-title"><text>{{group.label}}</text><button class="group-complete" data-time="{{group.key}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError}}">整组完成</button></view>
+        <view class="group-title"><text>{{group.label}}</text><button class="group-complete" data-time="{{group.key}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError || pendingBatch || batchRecoveryError}}">整组完成</button></view>
         <task-row
           wx:for="{{group.items}}"
           wx:key="key"
@@ -165,7 +196,7 @@
         <view class="group-head">
           <plant-thumb src="{{item.photo}}" size="small"></plant-thumb>
           <text class="g-name" data-id="{{item.id}}" bindtap="goDetail">{{item.name}}</text>
-          <button class="group-complete" data-plant="{{item.id}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError}}">整株完成</button>
+          <button class="group-complete" data-plant="{{item.id}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError || pendingBatch || batchRecoveryError}}">整株完成</button>
         </view>
         <view class="g-tasks">
           <task-row wx:for="{{item.tasks}}" wx:for-item="t" wx:key="key"
@@ -182,7 +213,7 @@
 
     <block wx:if="{{activeView==='type'}}">
       <view class="card grouped-card" wx:for="{{typeGroups}}" wx:for-item="group" wx:key="type">
-        <view class="group-title"><text>{{group.label}}</text><button class="group-complete" data-type="{{group.type}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError}}">整组完成</button></view>
+        <view class="group-title"><text>{{group.label}}</text><button class="group-complete" data-type="{{group.type}}" bindtap="completeTaskGroup" disabled="{{busy || loading || loadError || pendingBatch || batchRecoveryError}}">整组完成</button></view>
         <task-row
           wx:for="{{group.items}}"
           wx:key="key"

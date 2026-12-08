@@ -6,6 +6,7 @@ const reminder = require('../../utils/reminder');
 const pagination = require('../../utils/pagination');
 const { uniqueId } = require('../../utils/id');
 const notifications = require('../../services/notifications');
+const BATCH_RECOVERY_READ_ERROR = '无法读取保留的批量进度，请重试；确认进度前不会发起新批次。';
 
 const CARE_TYPES = [
   { key: 'water', name: '浇水' },
@@ -15,6 +16,38 @@ const CARE_TYPES = [
   { key: 'pest', name: '防治病虫害' },
   { key: 'measure', name: '测量' }
 ];
+
+function accountIdentity() {
+  if (typeof account.isAuthorized !== 'function' || typeof account.getSession !== 'function') return null;
+  try {
+    if (!account.isAuthorized()) return null;
+    const session = account.getSession();
+    return session && typeof session.openid === 'string' && session.openid ?
+      JSON.stringify([session.openid, session.loggedInAt || '', session.expiresAt || '']) : null;
+  } catch (error) { return null; }
+}
+
+function count(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+}
+
+function batchCounts(summary) {
+  const value = summary || {};
+  const saved = count(value.saved);
+  const skipped = count(value.skipped);
+  const failed = count(value.failed);
+  const unknown = count(value.unknown);
+  const pending = count(value.pending);
+  return { saved, skipped, failed, unknown, pending, confirmed: saved + skipped,
+    remaining: failed + unknown + pending, total: count(value.total) || saved + skipped + failed + unknown + pending };
+}
+
+function batchTaskRefs(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).map(task => ({
+    key: task.key, plantId: task.plantId, type: task.type, taskId: task.taskId || ''
+  }));
+}
 
 function buildTimeGroups(tasks) {
   const today = format.today();
@@ -78,6 +111,9 @@ definePage({
     selectedTaskCount: 0,
     taskCount: 0,
     batchProgress: '',
+    batchProgressPercent: 0,
+    pendingBatch: null,
+    batchRecoveryError: '',
     overdueCount: 0,
     careHasMore: false,
     reminderHasMore: false,
@@ -90,8 +126,99 @@ definePage({
     manualTaskPlants: []
   },
 
-  onShow() {
-    if (this.data.busy) return;
+  ensurePageState() {
+    if (typeof this._alive === 'undefined') this._alive = true;
+    if (typeof this._pageEpoch !== 'number') this._pageEpoch = 0;
+    if (typeof this._loadVersion !== 'number') this._loadVersion = 0;
+  },
+
+  onLoad() {
+    this.ensurePageState();
+    this._alive = true;
+  },
+
+  onHide() {
+    this.ensurePageState();
+    this._alive = false;
+    this._pageEpoch += 1;
+    this._loadVersion += 1;
+    if (this._batchRun) {
+      this._batchRun.release();
+      if (this._batchRun.dismissModal) this._batchRun.dismissModal();
+    }
+  },
+
+  onUnload() {
+    this.onHide();
+  },
+
+  waitForSession() {
+    try {
+      const app = typeof getApp === 'function' && getApp();
+      return app && app.globalData && app.globalData.sessionReady;
+    } catch (error) { return null; }
+  },
+
+  pageContext() {
+    this.ensurePageState();
+    return { epoch: this._pageEpoch, identity: accountIdentity() };
+  },
+
+  isContextCurrent(context) {
+    return context && context.identity !== null && this._alive && this._pageEpoch === context.epoch &&
+      accountIdentity() === context.identity;
+  },
+
+  clearPrivateState() {
+    this._allTasks = [];
+    this._allCarePlants = [];
+    this._filteredCarePlants = [];
+    this._allCareRecords = [];
+    this._filteredCareRecords = [];
+    this._selectedTaskKeys = {};
+    this._selectedCareIds = {};
+    this._plantMeta = {};
+    this._taskRequestId = '';
+    this._taskRequestDate = '';
+    this._careRequestId = '';
+    this._careRequestDate = '';
+    this._pendingBatchReadFailed = false;
+    if (this._alive) this.setData({
+      groups: [], flatTasks: [], timeGroups: [], typeGroups: [], carePlants: [], careRecords: [],
+      manualTaskPlants: [], careFilters: [], selectedCareCount: 0, allCareSelected: false,
+      batchSelecting: false, selectedTaskCount: 0, taskCount: 0, overdueCount: 0,
+      careHasMore: false, reminderHasMore: false, recordHasMore: false,
+      recordPlants: [{ id: '', name: '全部植物' }], recordPlantIndex: 0, recordTypeIndex: 0,
+      pendingBatch: null, batchRecoveryError: '', busy: false, batchProgress: '', batchProgressPercent: 0, loading: false, loadError: ''
+    });
+  },
+
+  syncPageIdentity(identity) {
+    if (typeof this._pageIdentity !== 'undefined' && this._pageIdentity !== identity) {
+      if (typeof dataApi.invalidateBundle === 'function') dataApi.invalidateBundle();
+      this._pageEpoch += 1;
+      this._loadVersion += 1;
+      if (this._batchRun) {
+        this._batchRun.release();
+        if (this._batchRun.dismissModal) this._batchRun.dismissModal();
+      }
+      this.clearPrivateState();
+    }
+    this._pageIdentity = identity;
+  },
+
+  async onShow() {
+    this.ensurePageState();
+    this._alive = true;
+    this._pageEpoch += 1;
+    this._loadVersion += 1;
+    this.syncPageIdentity(accountIdentity());
+    const epoch = this._pageEpoch;
+    this.setData({ busy: false, batchProgress: '', batchProgressPercent: 0 });
+    await Promise.resolve(this.waitForSession()).catch(() => {});
+    if (!this._alive || this._pageEpoch !== epoch) return;
+    const identity = accountIdentity();
+    this.syncPageIdentity(identity);
     if (wx.getStorageSync('careUpcomingWindow') === 2) {
       this.setData({ upcomingWindow: true });
       wx.removeStorageSync('careUpcomingWindow');
@@ -101,32 +228,15 @@ definePage({
       this.setData({ activeSection: entrySection });
       wx.removeStorageSync('careEntrySection');
     }
-    if (!account.requireLogin()) {
-      this.setData({
-        groups: [],
-        flatTasks: [],
-        timeGroups: [],
-        typeGroups: [],
-        carePlants: [],
-        careRecords: [],
-        manualTaskPlants: [],
-        careFilters: [],
-        selectedCareCount: 0,
-        allCareSelected: false,
-        batchSelecting: false,
-        selectedTaskCount: 0,
-        taskCount: 0,
-        overdueCount: 0,
-        careHasMore: false,
-        reminderHasMore: false,
-        recordHasMore: false,
-        guest: account.isGuest(),
-        loading: false
-      });
+    const authorized = typeof account.requireLogin !== 'function' || account.requireLogin();
+    if (!authorized || identity === null) {
+      this.clearPrivateState();
+      this.setData({ guest: typeof account.isGuest === 'function' && account.isGuest() });
       return;
     }
     this.setData({ guest: false });
-    this.load();
+    this.syncPendingBatch();
+    return this.load();
   },
 
   switchView(e) {
@@ -140,14 +250,32 @@ definePage({
   },
 
   async load(options) {
+    this.ensurePageState();
+    if (!this._alive) return;
+    const identity = accountIdentity();
+    this.syncPageIdentity(identity);
+    if (identity === null) {
+      this.clearPrivateState();
+      return;
+    }
+    const context = this.pageContext();
+    const version = this._loadVersion += 1;
+    const isCurrent = () => this.isContextCurrent(context) && this._loadVersion === version;
+    const force = !!options && options.force === true;
     this.setData({ loading: true, loadError: '' });
     let bundle;
     try {
-      bundle = await dataApi.loadBundle();
+      if (force && typeof dataApi.invalidateBundle === 'function') dataApi.invalidateBundle();
+      bundle = await dataApi.loadBundle({ force });
     } catch (error) {
+      if (!isCurrent()) return;
       this.setData({ loading: false, loadError: error.message || '读取失败，请重试' });
       return;
+    } finally {
+      if (this._alive && this._pageEpoch === context.epoch && this._loadVersion === version &&
+        accountIdentity() !== context.identity) this.onShow();
     }
+    if (!isCurrent()) return;
     const plants = bundle.plants.filter(p => !p.memorialized);
     const manualTaskPlants = plants.filter(plant => plant.status !== '死亡').map(plant => ({
       id: plant.id, name: plant.name, count: (plant.manualTasks || []).filter(task => !task.done).length
@@ -243,6 +371,11 @@ definePage({
     this.renderTaskPage(1);
     this.renderCarePage(1);
     this.renderRecordPage(1);
+    this.syncPendingBatch();
+  },
+
+  retryLoad() {
+    return this.load({ force: true });
   },
 
   renderTaskPage(pageNumber) {
@@ -366,8 +499,254 @@ definePage({
     this.confirmBatchTasks((this._allTasks || []).filter(task => (this._selectedTaskKeys || {})[task.key]));
   },
 
+  getPendingBatch() {
+    this._pendingBatchReadFailed = false;
+    if (accountIdentity() === null || typeof dataApi.getPendingCareBatch !== 'function') return null;
+    try {
+      return dataApi.getPendingCareBatch() || null;
+    } catch (error) {
+      this._pendingBatchReadFailed = true;
+      return null;
+    }
+  },
+
+  syncPendingBatch() {
+    this.ensurePageState();
+    if (!this._alive || accountIdentity() === null) return null;
+    const context = this.pageContext();
+    let summary;
+    let pendingBatch;
+    try {
+      summary = this.getPendingBatch();
+      pendingBatch = summary ? Object.assign({ kind: summary.kind, requestId: summary.requestId, date: summary.date }, batchCounts(summary)) : null;
+    } catch (error) {
+      this._pendingBatchReadFailed = true;
+    }
+    if (!this.isContextCurrent(context)) return null;
+    if (this._pendingBatchReadFailed) {
+      this.setData({ pendingBatch: null, batchRecoveryError: BATCH_RECOVERY_READ_ERROR });
+      return null;
+    }
+    if (typeof dataApi.getPendingCareBatch === 'function') {
+      this._taskRequestId = summary && summary.kind === 'tasks' ? summary.requestId : '';
+      this._taskRequestDate = summary && summary.kind === 'tasks' ? summary.date : '';
+      this._careRequestId = summary && summary.kind === 'care' ? summary.requestId : '';
+      this._careRequestDate = summary && summary.kind === 'care' ? summary.date : '';
+    }
+    this.setData({ pendingBatch, batchRecoveryError: '' });
+    return summary;
+  },
+
+  retryPendingBatch() {
+    const context = this.pageContext();
+    if (!this.isContextCurrent(context) || this.data.busy) return;
+    this.syncPendingBatch();
+  },
+
+  hasActiveBatch() {
+    return this._batchRun && this._batchRun.context.identity === accountIdentity();
+  },
+
+  guardNewBatch() {
+    const context = this.pageContext();
+    if (!this.isContextCurrent(context)) return false;
+    if (this.hasActiveBatch()) {
+      wx.showToast({ title: '上一批仍在处理，请稍后核对进度。', icon: 'none' });
+      return false;
+    }
+    const wasPending = !!this.data.pendingBatch;
+    const pending = this.syncPendingBatch();
+    if (!this.isContextCurrent(context)) return false;
+    if (this.data.batchRecoveryError) {
+      wx.showToast({ title: '请先重试读取批量进度。', icon: 'none' });
+      return false;
+    }
+    if (pending) {
+      wx.showToast({ title: '还有待确认的批次，请先核对进度或继续完成。', icon: 'none' });
+      return false;
+    }
+    if (wasPending) {
+      this.load({ force: true });
+      wx.showToast({ title: '批次状态已变化，请刷新后重新选择。', icon: 'none' });
+      return false;
+    }
+    return true;
+  },
+
+  batchOptions(run, kind) {
+    return {
+      kind,
+      shouldContinue: () => this.isContextCurrent(run.context) && this._batchRun === run,
+      onProgress: progress => {
+        if (!this.isContextCurrent(run.context) || this._batchRun !== run) return;
+        const counts = batchCounts(progress);
+        const total = count(progress.total);
+        const checking = progress.phase === 'checking';
+        this.syncPendingBatch();
+        this.setData({
+          batchProgress: (checking ? '正在核对' : '正在记录') + '，已确认 ' + counts.confirmed + ' / ' + total +
+            ' 项' + (counts.unknown ? '，' + counts.unknown + ' 项待确认' : ''),
+          batchProgressPercent: total ? Math.min(100, Math.round(counts.confirmed * 100 / total)) : 0
+        });
+      }
+    };
+  },
+
+  showBatchModal(run, options) {
+    if (!this.isContextCurrent(run.context) || this._batchRun !== run) return Promise.resolve();
+    return new Promise(resolve => {
+      let settled = false;
+      const dismiss = () => {
+        if (settled) return;
+        settled = true;
+        run.dismissModal = null;
+        resolve();
+      };
+      run.dismissModal = dismiss;
+      wx.showModal(Object.assign({}, options, { showCancel: false, success: dismiss, fail: dismiss }));
+    });
+  },
+
+  batchOutcome(result, kind, checking) {
+    const counts = batchCounts(result);
+    if (!result) return {
+      title: '批次状态已更新',
+      content: '当前没有待恢复的批量记录，养护列表将重新读取。'
+    };
+    if (checking) return {
+      title: '进度已核对',
+      content: result ? '已确认 ' + counts.confirmed + ' 项，' + counts.unknown + ' 项待确认，' + counts.pending +
+        ' 项未处理' + (counts.failed ? '，' + counts.failed + ' 项需重试' : '') +
+        '。核对不会新增养护记录。' + (result.message ? '提示：' + result.message : '') :
+        '当前没有待恢复的批量记录，养护列表将重新读取。'
+    };
+    const unit = kind === 'care' ? ' 株' : ' 项';
+    const confirmed = (kind === 'care' ? '已记录 ' : '已完成 ') + counts.saved + unit +
+      (counts.skipped ? '，' + counts.skipped + unit + '已失效，未作更改' : '');
+    if (counts.unknown || counts.pending) return {
+      title: '批量进度已保留',
+      content: confirmed + '，' + counts.unknown + ' 项待确认，' + counts.pending + ' 项尚未处理' +
+        (counts.failed ? '，' + counts.failed + ' 项需重试' : '') +
+        '。原批次和日期已保留，请先核对进度再继续。' + (result && result.message ? '提示：' + result.message : '')
+    };
+    return {
+      title: counts.failed ? (counts.confirmed ? (kind === 'care' ? '部分植物未记录' : '部分事项未完成') :
+        (kind === 'care' ? '批量养护失败' : '批量完成失败')) : (kind === 'care' ? '养护已记录' : '批量处理完成'),
+      content: confirmed + (counts.failed ? '，' + counts.failed + unit + '失败，已保留勾选。原因：' +
+        (result && result.message || '处理失败，请稍后重试。') : '。')
+    };
+  },
+
+  batchSelections(result, kind, tasks) {
+    const rows = result && Array.isArray(result.results) ? result.results : [];
+    const selected = {};
+    if (result) batchTaskRefs(tasks).forEach(task => {
+      const row = rows.find(item => item && item.key === task.key);
+      if (!row || !['saved', 'skipped'].includes(row.status)) selected[kind === 'care' ? task.plantId : task.key] = true;
+    });
+    if (kind === 'care') return { careSelection: selected };
+    this._selectedTaskKeys = selected;
+    this.setData({ batchSelecting: !!Object.keys(selected).length, selectedTaskCount: Object.keys(selected).length });
+    return { taskSelection: selected };
+  },
+
+  async executeBatch(kind, tasks, work, checking) {
+    const context = this.pageContext();
+    if (!this.isContextCurrent(context) || this.data.busy || this.hasActiveBatch()) return;
+    const releaseNotices = notifications.suspend();
+    let released = false;
+    const run = { context, release: () => {
+      if (released) return;
+      released = true;
+      releaseNotices();
+    } };
+    this._batchRun = run;
+    this.setData({ busy: true, batchProgress: checking ? '正在核对原批次进度' : '正在保存批量进度', batchProgressPercent: 0 });
+    wx.showLoading({ title: checking ? '核对中' : '批量记录中', mask: true });
+    try {
+      const result = await work(this.batchOptions(run, kind));
+      if (!this.isContextCurrent(context) || this._batchRun !== run) return result;
+      this.syncPendingBatch();
+      const selections = this.batchSelections(result, kind, result && result.tasks || tasks);
+      if (!batchCounts(result).remaining) {
+        if (kind === 'care') { this._careRequestId = ''; this._careRequestDate = ''; }
+        else { this._taskRequestId = ''; this._taskRequestDate = ''; }
+      }
+      wx.hideLoading();
+      await this.showBatchModal(run, this.batchOutcome(result, kind, checking));
+      if (!this.isContextCurrent(context) || this._batchRun !== run) return result;
+      await this.load(Object.assign({ force: true }, selections));
+      return result;
+    } catch (error) {
+      if (!this.isContextCurrent(context) || this._batchRun !== run) return;
+      const pending = this.syncPendingBatch();
+      wx.hideLoading();
+      if (this.data.batchRecoveryError) wx.showToast({ title: '请先重试读取批量进度。', icon: 'none' });
+      else if (pending) await this.showBatchModal(run, this.batchOutcome(Object.assign({}, pending, { message: error.message || '' }), kind, checking));
+      else wx.showToast({ title: error.message || '处理失败，请稍后重试', icon: 'none' });
+      if (this.isContextCurrent(context) && this._batchRun === run) {
+        const selections = pending ? this.batchSelections(pending, kind, pending.tasks || tasks) : {};
+        await this.load(Object.assign({ force: true }, selections));
+      }
+    } finally {
+      run.release();
+      if (this._batchRun === run) this._batchRun = null;
+      if (this.isContextCurrent(context)) {
+        wx.hideLoading();
+        this.setData({ busy: false, batchProgress: '', batchProgressPercent: 0 });
+        this.syncPendingBatch();
+      } else if (this._alive && this._pageEpoch === context.epoch && accountIdentity() !== context.identity) this.onShow();
+    }
+  },
+
+  async checkPendingBatch() {
+    const context = this.pageContext();
+    if (!this.isContextCurrent(context) || this.data.busy || this.data.loading) return;
+    if (this.hasActiveBatch()) {
+      wx.showToast({ title: '上一批仍在处理，请稍后核对进度。', icon: 'none' });
+      return;
+    }
+    const pending = this.syncPendingBatch();
+    if (!this.isContextCurrent(context) || this.data.batchRecoveryError) return;
+    if (!pending) return this.load({ force: true });
+    if (typeof dataApi.inspectPendingCareBatch !== 'function') return;
+    return this.executeBatch(pending.kind, batchTaskRefs(pending.tasks), options => dataApi.inspectPendingCareBatch(options), true);
+  },
+
+  resumePendingBatch() {
+    const context = this.pageContext();
+    if (!this.isContextCurrent(context) || this.data.busy || this.data.loading) return;
+    if (this.hasActiveBatch()) {
+      wx.showToast({ title: '上一批仍在处理，请稍后核对进度。', icon: 'none' });
+      return;
+    }
+    const pending = this.syncPendingBatch();
+    if (!this.isContextCurrent(context) || this.data.batchRecoveryError) return;
+    if (!pending) return this.load({ force: true });
+    if (typeof dataApi.resumeCareBatch !== 'function') return;
+    const counts = batchCounts(pending);
+    if (!counts.remaining) {
+      wx.showToast({ title: '本批已确认，请核对进度完成清理。', icon: 'none' });
+      return;
+    }
+    wx.showModal({
+      title: '继续原批次',
+      content: '继续处理原批次的 ' + counts.remaining + ' 项，养护记录日期仍为 ' + pending.date +
+        '。尚未确认的请求会先核对，已完成的事项不会重复记录。',
+      confirmText: '继续完成', confirmColor: '#2e7d5b',
+      success: res => {
+        if (!res.confirm || !this.isContextCurrent(context) || this.data.busy || this.hasActiveBatch()) return;
+        const current = this.syncPendingBatch();
+        if (!this.isContextCurrent(context) || this.data.batchRecoveryError || !current ||
+          current.requestId !== pending.requestId || current.date !== pending.date || current.kind !== pending.kind) return;
+        return this.executeBatch(current.kind, batchTaskRefs(current.tasks), options => dataApi.resumeCareBatch(options), false);
+      }
+    });
+  },
+
   confirmBatchTasks(tasks) {
-    if (this.data.busy || this.data.loading || this.data.loadError || !tasks.length) return;
+    if (this.data.busy || this.data.loading || this.data.loadError || !this.guardNewBatch() || !tasks.length) return;
+    const context = this.pageContext();
     const future = tasks.filter(task => task.due > format.today()).length;
     const counts = {};
     tasks.forEach(task => { const name = reminder.CARE_TYPE_NAME[task.type] || '手动任务'; counts[name] = (counts[name] || 0) + 1; });
@@ -376,42 +755,18 @@ definePage({
       content: Object.keys(counts).map(name => name + ' ' + counts[name] + ' 项').join('、') +
         '。仅在实际完成后确认，养护记录会记在今天。' + (future ? '其中 ' + future + ' 项尚未到期，将提前完成。' : ''),
       confirmText: '确认完成', confirmColor: '#2e7d5b',
-      success: res => { if (res.confirm) this.runBatchTasks(tasks); }
+      success: res => { if (res.confirm && this.isContextCurrent(context)) return this.runBatchTasks(tasks); }
     });
   },
 
   async runBatchTasks(tasks) {
-    if (this.data.busy || this.data.loading || this.data.loadError || !tasks.length) return;
-    const resumeNotices = notifications.suspend();
+    if (this.data.busy || this.data.loading || this.data.loadError || !this.guardNewBatch() || !tasks.length) return;
     this._taskRequestId = this._taskRequestId || uniqueId('care');
     this._taskRequestDate = this._taskRequestDate || format.today();
-    this.setData({ busy: true, batchProgress: '正在处理 0 / ' + tasks.length + ' 项' });
-    wx.showLoading({ title: '批量记录中', mask: true });
-    try {
-      const result = await dataApi.completeCareTasks(tasks, {
-        requestId: this._taskRequestId, date: this._taskRequestDate,
-        onProgress: progress => this.setData({ batchProgress: '已处理 ' + progress.processed + ' / ' + progress.total + ' 项' })
-      });
-      const failed = {};
-      result.results.forEach(item => { if (item.status === 'failed') failed[item.key] = true; });
-      this._selectedTaskKeys = failed;
-      if (!result.failed) { this._taskRequestId = ''; this._taskRequestDate = ''; }
-      this.setData({ batchSelecting: !!result.failed, selectedTaskCount: result.failed });
-      wx.hideLoading();
-      await new Promise(resolve => wx.showModal({
-        title: result.failed ? '部分事项未完成' : '批量处理完成',
-        content: '已完成 ' + result.saved + ' 项' + (result.skipped ? '，' + result.skipped + ' 项已失效，未作更改' : '') +
-          (result.failed ? '，' + result.failed + ' 项失败，已保留勾选，可再次点击批量完成重试。' + (result.message || '') : '。'),
-        showCancel: false, success: resolve, fail: resolve
-      }));
-      await this.load({ taskSelection: failed });
-    } catch (error) {
-      wx.showToast({ title: error.message || '处理失败，请重试', icon: 'none' });
-    } finally {
-      wx.hideLoading();
-      this.setData({ busy: false, batchProgress: '' });
-      resumeNotices();
-    }
+    const requestId = this._taskRequestId;
+    const date = this._taskRequestDate;
+    const refs = batchTaskRefs(tasks);
+    return this.executeBatch('tasks', refs, options => dataApi.completeCareTasks(refs, Object.assign(options, { requestId, date })), false);
   },
 
   renderRecordPage(pageNumber) {
@@ -549,7 +904,8 @@ definePage({
   },
 
   batchCare() {
-    if (this.data.busy || this.data.loading || this.data.loadError) return;
+    if (this.data.busy || this.data.loading || this.data.loadError || !this.guardNewBatch()) return;
+    const context = this.pageContext();
     const targets = (this._allCarePlants || []).filter(item => this._selectedCareIds[item.id]);
     if (!targets.length) {
       wx.showToast({ title: '请先选择植物', icon: 'none' });
@@ -558,6 +914,7 @@ definePage({
     wx.showActionSheet({
       itemList: CARE_TYPES.map(item => item.name),
       success: (res) => {
+        if (!this.isContextCurrent(context)) return;
         const type = CARE_TYPES[res.tapIndex];
         if (!type) return;
         wx.showModal({
@@ -566,34 +923,16 @@ definePage({
           confirmText: '确认养护',
           confirmColor: '#2e7d5b',
           success: async (modal) => {
-            if (!modal.confirm || this.data.busy || this.data.loading || this.data.loadError) return;
-            const resumeNotices = notifications.suspend();
-            this.setData({ busy: true });
+            if (!modal.confirm || !this.isContextCurrent(context) || this.data.busy || this.data.loading ||
+              this.data.loadError || !this.guardNewBatch()) return;
             this._careRequestId = this._careRequestId || uniqueId('care');
             this._careRequestDate = this._careRequestDate || format.today();
-            wx.showLoading({ title: '记录中', mask: true });
-            try {
-              const result = await dataApi.batchCare(targets.map(item => item.id), type.name, {
-                requestId: this._careRequestId, date: this._careRequestDate,
-                onProgress: progress => wx.showLoading({ title: progress.processed + '/' + progress.total + ' 株', mask: true })
-              });
-              wx.hideLoading();
-              const failed = {};
-              targets.forEach(item => {
-                if (result.results.some(row => row.key === item.id + '_' + type.name && row.status === 'failed')) failed[item.id] = true;
-              });
-              if (!result.failed) { this._careRequestId = ''; this._careRequestDate = ''; }
-              await new Promise(resolve => wx.showModal({ title: result.failed ? '部分植物未记录' : '养护已记录', showCancel: false,
-                content: '已记录 ' + result.saved + ' 株' + (result.skipped ? '，跳过 ' + result.skipped + ' 株已失效植物' : '') +
-                  (result.failed ? '，' + result.failed + ' 株失败，已保留勾选，请重试。' + (result.message || '') : '。'), success: resolve, fail: resolve }));
-              await this.load({ careSelection: failed });
-            } catch (error) {
-              wx.hideLoading();
-              wx.showToast({ title: error.message || '记录失败，请重试', icon: 'none' });
-            } finally {
-              this.setData({ busy: false });
-              resumeNotices();
-            }
+            const ids = targets.map(item => item.id);
+            const requestId = this._careRequestId;
+            const date = this._careRequestDate;
+            const refs = ids.map(id => ({ key: id + '_' + type.name, plantId: id, type: type.name }));
+            return this.executeBatch('care', refs, options => dataApi.batchCare(ids, type.name,
+              Object.assign(options, { requestId, date })), false);
           }
         });
       }
